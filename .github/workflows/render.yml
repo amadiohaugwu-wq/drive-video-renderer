@@ -1,0 +1,75 @@
+name: Render videos from Google Drive
+
+on:
+  workflow_dispatch:
+    inputs:
+      root_folder_id:
+        description: "Drive ID of the Kaggle Batch Uploads folder. Empty = repo variable DRIVE_ROOT_FOLDER_ID"
+        required: false
+        default: ""
+      max_jobs:
+        description: "Maximum videos to render in this run"
+        required: false
+        default: "5"
+  schedule:
+    - cron: "*/30 * * * *"   # checks the Drive queue every 30 minutes; delete this block if you only want the manual Run workflow button
+
+concurrency:
+  group: drive-render
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DRIVE_ROOT_FOLDER_ID: ${{ inputs.root_folder_id || vars.DRIVE_ROOT_FOLDER_ID || '173tqQTimvhGee-KGJNkFbHDP0XZELPF-' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      has_jobs: ${{ steps.q.outputs.has_jobs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - id: q
+        name: Look for videos waiting in Kaggle Batch Uploads
+        env:
+          GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
+        run: python3 tools/drive_render.py list
+
+  render:
+    needs: check
+    if: needs.check.outputs.has_jobs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg, fonts and Chromium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-comic-neue fonts-liberation fonts-noto-color-emoji fontconfig
+          pip install requests numpy pillow playwright
+          playwright install --with-deps chromium
+      - name: Map Comic Sans to Comic Neue (Linux has no Comic Sans)
+        run: |
+          mkdir -p ~/.config/fontconfig
+          cat > ~/.config/fontconfig/fonts.conf <<'XML'
+          <?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <match target="pattern"><test name="family"><string>Comic Sans MS</string></test><edit name="family" mode="assign" binding="same"><string>Comic Neue</string></edit></match>
+            <match target="pattern"><test name="family"><string>Comic Sans</string></test><edit name="family" mode="assign" binding="same"><string>Comic Neue</string></edit></match>
+          </fontconfig>
+          XML
+          fc-cache -f
+      - name: Render, check and upload to Drive
+        env:
+          GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
+        run: python3 tools/drive_render.py run --max-jobs "${{ inputs.max_jobs || '5' }}"
