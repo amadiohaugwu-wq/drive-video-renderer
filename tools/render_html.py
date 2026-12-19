@@ -10,8 +10,8 @@ sfx.json (--sfx-json) -> sound effects are built in Python (tools/sfx_mixer.py) 
 window.__soundtrack(durationSeconds) -> base64 WAV (older pages), used only when there is no sfx.json.
 Capture: the element #stage (else the first canvas, else the page) is screenshotted and scaled to --w x --h; #playBtn, #dbg, buttons and sliders are hidden.
 preflight: python3 tools/render_html.py preflight --html animation.html --audio audio.mp3 [--sfx-json sfx.json]  (fails fast with plain-English problems)."""
-import argparse,base64,json,os,re,subprocess,sys,tempfile,shutil
-from multiprocessing import Pool
+import argparse,base64,json,os,re,subprocess,sys,tempfile,shutil,time
+from multiprocessing import Pool,Value
 HOOK="(()=>window.__seekTo||window._seekTo||window.seekTo||null)()"
 def dur(p):
     return float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",p]).decode().strip())
@@ -52,6 +52,19 @@ def venc_args(a):
         return ["-c:v","libx264","-preset",a.preset,"-crf",str(crf),"-maxrate",a.maxrate,"-bufsize",str(int(float(a.maxrate.rstrip("MmKk"))*2))+a.maxrate[-1],"-g",g,"-pix_fmt","yuv420p"]
     crf=a.crf if a.crf is not None else 22
     return ["-c:v","libx265","-preset",a.preset,"-crf",str(crf),"-tag:v","hvc1","-pix_fmt","yuv420p","-g",g,"-x265-params","log-level=error:vbv-maxrate=%d:vbv-bufsize=%d"%(int(float(a.maxrate.rstrip("MmKk"))*(1000 if a.maxrate[-1] in "Mm" else 1)),int(float(a.maxrate.rstrip("MmKk"))*(2000 if a.maxrate[-1] in "Mm" else 2)))]
+_PG={}
+def _init_prog(counter,total,t0,every):
+    _PG.update(c=counter,total=total,t0=t0,every=every)
+def prog_line(done,total,t0):
+    el=max(time.time()-t0,0.001);fps=done/el;eta=(total-done)/fps if fps>0 else 0
+    return f"PROGRESS frames={done}/{total} pct={100.0*done/max(total,1):.1f} elapsed={int(el)}s fps={fps:.1f} eta={int(eta)}s"
+def tick():
+    c=_PG.get("c")
+    if c is None:return
+    with c.get_lock():
+        c.value+=1;n=c.value
+    if n%_PG["every"]==0 or n==_PG["total"]:print(prog_line(n,_PG["total"],_PG["t0"]),flush=True)
+def stage(name):print("STAGE "+name,flush=True)
 def seg(a):
     html,w,h,fps,i0,i1,out,venc=a
     from playwright.sync_api import sync_playwright
@@ -61,7 +74,7 @@ def seg(a):
             print("NO_SEEK_HOOK",file=sys.stderr);sys.exit(3)
         ff=subprocess.Popen(["ffmpeg","-y","-loglevel","error","-f","image2pipe","-framerate",str(fps),"-i","-","-vf",f"scale={w}:{h}:flags=lanczos"]+venc+["-r",str(fps),out],stdin=subprocess.PIPE)
         for i in range(i0,i1):
-            seek(pg,i/fps); ff.stdin.write(grab(pg))
+            seek(pg,i/fps); ff.stdin.write(grab(pg)); tick()
         ff.stdin.close(); ff.wait(); b.close()
     return logs
 def cmd_render(a):
@@ -89,11 +102,15 @@ def cmd_render(a):
     for k in range(W):
         i0,i1=k*per,min(n,(k+1)*per)
         if i0<i1: jobs.append((a.html,a.w,a.h,a.fps,i0,i1,os.path.join(tmp,f"seg{k:02d}.mp4"),VENC))
-    with Pool(len(jobs)) as p: p.map(seg,jobs)
+    stage("rendering frames");counter=Value("i",0);t0=time.time()
+    print(prog_line(0,n,t0),flush=True)
+    with Pool(len(jobs),initializer=_init_prog,initargs=(counter,n,t0,max(1,a.progress_every))) as p: p.map(seg,jobs)
+    stage("joining video segments")
     lst=os.path.join(tmp,"list.txt"); open(lst,"w").write("".join(f"file '{j[6]}'\n" for j in jobs))
     vid=os.path.join(tmp,"video.mp4")
     subprocess.check_call(["ffmpeg","-y","-loglevel","error","-f","concat","-safe","0","-i",lst,"-c","copy",vid])
     os.makedirs(os.path.dirname(os.path.abspath(a.out)),exist_ok=True)
+    stage("mixing audio")
     # ---- audio: duck music under the narration, mix, then loudness-normalize the OUTPUT mix (source MP3 is never touched)
     mix=os.path.join(tmp,"mix.wav")
     cmd=["ffmpeg","-y","-loglevel","error","-i",a.audio]
@@ -116,6 +133,7 @@ def cmd_render(a):
             final=os.path.join(tmp,"final.wav")
             subprocess.check_call(["ffmpeg","-y","-loglevel","error","-i",mix,"-af",f2,"-c:a","pcm_f32le",final]); norm={"before_lufs":float(ms["input_i"]),"target_lufs":a.lufs}
         except Exception as e: print("loudnorm skipped:",e)
+    stage("finalizing mp4")
     cmd=["ffmpeg","-y","-loglevel","error","-i",vid,"-i",final,"-map","0:v","-map","1:a","-c:v","copy"]+(["-tag:v","hvc1"] if a.codec=="h265" else [])
     cmd+=["-c:a","aac","-b:a",a.audio_bitrate,"-t",f"{d:.3f}","-movflags","+faststart",a.out]
     subprocess.check_call(cmd); shutil.rmtree(tmp,ignore_errors=True)
@@ -186,7 +204,7 @@ if __name__=="__main__":
     r.add_argument("--w",type=int,default=1920); r.add_argument("--h",type=int,default=1080); r.add_argument("--fps",type=int,default=30); r.add_argument("--workers",type=int,default=max(1,min(os.cpu_count() or 2,6))); r.add_argument("--settle",choices=["none","raf","raf2"],default="raf2")
     r.add_argument("--music-vol",type=float,default=0.9); r.add_argument("--no-soundtrack",action="store_true")
     r.add_argument("--codec",choices=["h265","h264"],default="h265"); r.add_argument("--crf",type=int,default=None); r.add_argument("--preset",default="fast"); r.add_argument("--maxrate",default="8M")
-    r.add_argument("--sfx-json",default=""); r.add_argument("--sfx-gain",type=float,default=1.0); r.add_argument("--sfx-report",default=""); r.add_argument("--no-duck",action="store_true"); r.add_argument("--no-loudnorm",action="store_true"); r.add_argument("--lufs",type=float,default=-16); r.add_argument("--audio-bitrate",default="192k"); r.set_defaults(f=cmd_render)
+    r.add_argument("--sfx-json",default=""); r.add_argument("--progress-every",type=int,default=100); r.add_argument("--sfx-gain",type=float,default=1.0); r.add_argument("--sfx-report",default=""); r.add_argument("--no-duck",action="store_true"); r.add_argument("--no-loudnorm",action="store_true"); r.add_argument("--lufs",type=float,default=-16); r.add_argument("--audio-bitrate",default="192k"); r.set_defaults(f=cmd_render)
     t=s.add_parser("stills"); t.add_argument("--html",required=True); t.add_argument("--out",required=True); t.add_argument("--w",type=int,default=1920); t.add_argument("--h",type=int,default=1080)
     t.add_argument("--at",default=""); t.add_argument("--settle",choices=["none","raf","raf2"],default="raf2"); t.add_argument("--every",type=float,default=10); t.add_argument("--duration",type=float,default=60); t.set_defaults(f=cmd_stills)
     q=s.add_parser("preflight"); q.add_argument("--html",required=True); q.add_argument("--audio",default=""); q.add_argument("--sfx-json",default=""); q.add_argument("--w",type=int,default=1920); q.add_argument("--h",type=int,default=1080); q.add_argument("--settle",choices=["none","raf","raf2"],default="raf2"); q.set_defaults(f=cmd_preflight)
