@@ -8,15 +8,11 @@ on:
         required: false
         default: ""
       max_jobs:
-        description: "Maximum videos to render in this run"
+        description: "Maximum videos to render at the same time in this run"
         required: false
-        default: "5"
+        default: "20"
   schedule:
     - cron: "*/30 * * * *"   # checks the Drive queue every 30 minutes; delete this block if you only want the manual Run workflow button
-
-concurrency:
-  group: drive-render
-  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -30,6 +26,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       has_jobs: ${{ steps.q.outputs.has_jobs }}
+      matrix: ${{ steps.q.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,13 +37,23 @@ jobs:
         name: Look for videos waiting in Kaggle Batch Uploads
         env:
           GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
-        run: python3 tools/drive_render.py list
+          MAX_JOBS: ${{ inputs.max_jobs || '20' }}
+        run: python3 tools/drive_render.py list --max-jobs "$MAX_JOBS"
 
   render:
     needs: check
     if: needs.check.outputs.has_jobs == 'true'
+    name: Render ${{ matrix.title }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    # one machine per video, all started at the same time; a failed video never stops the others
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
+    # never render the same video twice at once
+    concurrency:
+      group: render-${{ matrix.folder_id }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -72,4 +79,4 @@ jobs:
       - name: Render, check and upload to Drive
         env:
           GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
-        run: python3 tools/drive_render.py run --max-jobs "${{ inputs.max_jobs || '5' }}"
+        run: python3 tools/drive_render.py run --only "${{ matrix.folder_id }}"

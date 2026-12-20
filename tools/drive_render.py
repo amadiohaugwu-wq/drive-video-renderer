@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render queue worker: Google Drive -> render -> QA -> Google Drive.
 
-  python3 tools/drive_render.py list              # prints ready videos; writes has_jobs=true|false to $GITHUB_OUTPUT
+  python3 tools/drive_render.py list [--max-jobs 20]   # prints ready videos; writes has_jobs, count and a matrix (one entry per video) to $GITHUB_OUTPUT
   python3 tools/drive_render.py run [--max-jobs 5] [--only VIDEO_FOLDER_ID]
 
 Environment:
@@ -218,18 +218,26 @@ def process(job):
         finish(state="failed",error=str(e)[-1500:]);return False
     finally:shutil.rmtree(work,ignore_errors=True)
     return True
+def still_ready(j):
+    """Claim check right before starting: another run may have taken this video a moment ago."""
+    names={f["name"] for f in children(j["folder_id"])}
+    return "render.json" in names and "render_status.json" not in names
 def main():
-    ap=argparse.ArgumentParser();s=ap.add_subparsers(dest="cmd",required=True);s.add_parser("list");r=s.add_parser("run");r.add_argument("--max-jobs",type=int,default=5);r.add_argument("--only")
+    ap=argparse.ArgumentParser();s=ap.add_subparsers(dest="cmd",required=True);l=s.add_parser("list");l.add_argument("--max-jobs",type=int,default=20);r=s.add_parser("run");r.add_argument("--max-jobs",type=int,default=5);r.add_argument("--only")
     a=ap.parse_args();jobs=ready_jobs()
     if a.cmd=="list":
+        jobs=jobs[:a.max_jobs]
         print(json.dumps([{"title":j["name"],"folder_id":j["folder_id"]} for j in jobs]))
         go=os.environ.get("GITHUB_OUTPUT")
-        if go:open(go,"a").write(f"has_jobs={'true' if jobs else 'false'}\ncount={len(jobs)}\n")
+        if go:
+            matrix={"include":[{"folder_id":j["folder_id"],"title":j["name"]} for j in jobs]}
+            open(go,"a").write(f"has_jobs={'true' if jobs else 'false'}\ncount={len(jobs)}\nmatrix={json.dumps(matrix,separators=(',',':'))}\n")
         return 0
     if a.only:jobs=[j for j in jobs if j["folder_id"]==a.only]
     bad=0
     for j in jobs[:a.max_jobs]:
         print("== job:",j["name"],flush=True)
+        if not still_ready(j):print("   already taken by another run, skipping",flush=True);continue
         if process(j) is False:bad+=1
     return 1 if bad else 0
 if __name__=="__main__":sys.exit(main())
