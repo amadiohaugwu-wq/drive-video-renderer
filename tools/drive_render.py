@@ -10,14 +10,16 @@ Environment:
 
 Layout (the AI works inside the video's own folder, next to audio.mp3 and the SRT):
   Kaggle Batch Uploads / <Channel> / <Video title> /
-      audio.mp3, <title>.srt                  (already there)
-      animation.html, sfx.json, render.json   (pushed by the AI; render.json is written LAST and means "ready")
+      audio.mp3, <title>.srt                  (already there, never changed)
+      render_package.zip                      (pushed by the AI as ONE upload; its arrival means "ready")
+          animation.html, sfx.json, render.json, captions_max6.srt (optional), fonts (.ttf/.otf), CHANGELOG.md
+  Older jobs with the same files uploaded loose (render.json written last) still work.
   Result: <Video title>.mp4 is saved into that same folder, named after the folder.
 This worker writes render_status.json next to render.json (state: rendering | done | rejected | skipped | failed) and sets the folder property render_state.
 While rendering, render_status.json is refreshed about every STATUS_INTERVAL seconds (default 30) with: stage, frames_done, frames_total, progress_pct (frames), overall_pct (whole job), eta_min, updated.
 Child process output (preflight, render, QA) is streamed live to the Actions log.
 Nothing secret is ever printed or uploaded."""
-import argparse,json,os,re,shutil,subprocess,sys,tempfile,time
+import argparse,json,os,re,shutil,subprocess,sys,tempfile,time,zipfile
 import requests
 TOKEN_URL=os.environ.get("DRIVE_TOKEN_URL","https://oauth2.googleapis.com/token")
 API=os.environ.get("DRIVE_API_BASE","https://www.googleapis.com/drive/v3")
@@ -51,7 +53,7 @@ def children(pid,extra=""):
     out=[];pt=None
     while True:
         q=f"'{pid}' in parents and trashed=false"+(" and "+extra if extra else "")
-        p={"q":q,"fields":"nextPageToken,files(id,name,mimeType,size)","pageSize":200,"supportsAllDrives":"true","includeItemsFromAllDrives":"true"}
+        p={"q":q,"fields":"nextPageToken,files(id,name,mimeType,size,modifiedTime)","pageSize":200,"supportsAllDrives":"true","includeItemsFromAllDrives":"true"}
         if pt:p["pageToken"]=pt
         r=call("GET",API+"/files",params=p);r.raise_for_status();j=r.json();out+=j.get("files",[]);pt=j.get("nextPageToken")
         if not pt:return out
@@ -100,8 +102,8 @@ def ready_jobs():
     for ch in children(root,f"mimeType='{FOLDER}'"):
         if ch["name"].strip().lower() in SKIP_CHANNELS:continue
         for vf in children(ch["id"],f"mimeType='{FOLDER}'"):
-            files={f["name"]:f["id"] for f in children(vf["id"])}
-            if "render.json" in files and "render_status.json" not in files:jobs.append({"folder_id":vf["id"],"name":vf["name"],"channel":ch["name"].strip(),"files":files})
+            files={f["name"]:f["id"] for f in sorted(children(vf["id"]),key=lambda f:f.get("modifiedTime",""))}   # newest wins if a name appears twice
+            if ("render_package.zip" in files or "render.json" in files) and "render_status.json" not in files:jobs.append({"folder_id":vf["id"],"name":vf["name"],"channel":ch["name"].strip(),"files":files})
     return jobs
 def safe(s):return re.sub(r'[\\/:*?"<>|]+',"_",s).strip() or "video"
 def sh(cmd,**kw):
@@ -147,13 +149,33 @@ def last_json(text):
             try:return json.loads(ln)
             except Exception:pass
     return {}
+def extract_zip(zp,dest,max_mb=400):
+    """Unpack render_package.zip safely: top-level names only, no paths outside dest, size limit."""
+    os.makedirs(dest,exist_ok=True);out={};total=0
+    try:z=zipfile.ZipFile(zp)
+    except zipfile.BadZipFile:raise RuntimeError("render_package.zip is damaged or is not a zip file (the upload may have been cut off). Re-zip it, upload it again and delete render_status.json.")
+    with z:
+        bad=z.testzip()
+        if bad:raise RuntimeError(f"render_package.zip is damaged (first bad file: {bad})")
+        for i in z.infolist():
+            if i.is_dir():continue
+            name=i.filename.replace(chr(92),"/")
+            if name.startswith("/") or ".." in name.split("/") or name.startswith("__MACOSX"):continue
+            base=os.path.basename(name)
+            if not base or base.startswith("."):continue
+            total+=i.file_size
+            if total>max_mb*1e6:raise RuntimeError(f"render_package.zip is more than {max_mb} MB when unpacked")
+            p=os.path.join(dest,base)
+            with z.open(i) as src,open(p,"wb") as dst:shutil.copyfileobj(src,dst)
+            out[base]=p
+    return out
 def pick(files,want,pattern=None,exclude=()):
     if want and want in files:return want
     c=[n for n in files if pattern and n.lower().endswith(pattern) and not any(x in n.lower() for x in exclude)]
     return c[0] if len(c)==1 else (None if not c else sorted(c)[0])
 
 def process(job):
-    fid=job["folder_id"];files=dict(job["files"]);M=read_json(files["render.json"]);title=safe(job["name"])
+    fid=job["folder_id"];files=dict(job["files"]);zip_id=files.get("render_package.zip");M=None if zip_id else read_json(files["render.json"]);title=safe(job["name"])
     run_url=("%s/%s/actions/runs/%s"%(os.environ.get("GITHUB_SERVER_URL","https://github.com"),os.environ.get("GITHUB_REPOSITORY",""),os.environ.get("GITHUB_RUN_ID",""))) if os.environ.get("GITHUB_RUN_ID") else ""
     st={"state":"rendering","video":title,"channel":job["channel"],"started":time.strftime("%Y-%m-%d %H:%M:%SZ",time.gmtime()),"run":run_url}
     put_json(fid,"render_status.json",st);files["render_status.json"]=next(f["id"] for f in children(fid,"name='render_status.json'"));set_state(fid,"rendering")
@@ -163,21 +185,33 @@ def process(job):
         st.update(kw);st["finished"]=time.strftime("%Y-%m-%d %H:%M:%SZ",time.gmtime());put_json(fid,"render_status.json",st,files);set_state(fid,st["state"]);print("STATUS",json.dumps({k:v for k,v in st.items() if k!="log"}),flush=True)
     work=tempfile.mkdtemp(prefix="job_");here=os.path.dirname(os.path.abspath(__file__));tr=Tracker(fid,st,files);tr.stage("downloading files",2)
     try:
+        zipfiles={}
+        if zip_id:
+            zp=os.path.join(work,"render_package.zip");download(zip_id,zp);zipfiles=extract_zip(zp,os.path.join(work,"pkg"))
+            print("render_package.zip contains:",", ".join(sorted(zipfiles)),flush=True)
+            if "render.json" not in zipfiles:raise RuntimeError("render_package.zip has no render.json at its top level")
+            try:M=json.load(open(zipfiles["render.json"],encoding="utf-8-sig"))
+            except Exception as e:raise RuntimeError("render.json inside the zip is not valid JSON: "+str(e)[:100])
+        avail=dict(files)
+        for zn in zipfiles:avail[zn]="zip"
+        def fetch(name,dest):
+            if name in zipfiles:shutil.copyfile(zipfiles[name],dest)
+            else:download(files[name],dest)
         mp4name=title+".mp4"
         if M.get("skip_if_exists",True) and children(fid,"name='%s'"%mp4name.replace("'","\\'")):
             return finish(state="skipped",reason=f"{mp4name} already exists in this folder")
-        hn=pick(files,M.get("html","animation.html"),".html");an=pick(files,M.get("audio","audio.mp3"),".mp3")
-        sn=pick(files,M.get("srt"),".srt",exclude=("max6",)) if M.get("srt") else pick(files,None,".srt",exclude=("max6",))
-        xn=M.get("sfx","sfx.json") if M.get("sfx","sfx.json") in files else None
-        if not hn:raise RuntimeError("no animation.html in the folder")
+        hn=pick(avail,M.get("html","animation.html"),".html");an=pick(avail,M.get("audio","audio.mp3"),".mp3")
+        sn=pick(avail,M.get("srt"),".srt",exclude=("max6",)) if M.get("srt") else pick(avail,None,".srt",exclude=("max6",))
+        xn=M.get("sfx","sfx.json") if M.get("sfx","sfx.json") in avail else None
+        if not hn:raise RuntimeError("no animation.html in the package or the folder")
         if not an:raise RuntimeError("no audio.mp3 in the folder")
-        hp,ap_=os.path.join(work,"animation.html"),os.path.join(work,"audio.mp3");download(files[hn],hp);download(files[an],ap_)
+        hp,ap_=os.path.join(work,"animation.html"),os.path.join(work,"audio.mp3");fetch(hn,hp);fetch(an,ap_)
         sp=xp=None
-        if sn:sp=os.path.join(work,"captions.srt");download(files[sn],sp)
-        if xn and not M.get("no_soundtrack"):xp=os.path.join(work,"sfx.json");download(files[xn],xp)
+        if sn:sp=os.path.join(work,"captions.srt");fetch(sn,sp)
+        if xn and not M.get("no_soundtrack"):xp=os.path.join(work,"sfx.json");fetch(xn,xp)
         fd=os.path.expanduser("~/.fonts");os.makedirs(fd,exist_ok=True);nf=0
-        for n,i in files.items():
-            if n.lower().endswith((".ttf",".otf")):download(i,os.path.join(fd,n));nf+=1
+        for n in avail:
+            if n.lower().endswith((".ttf",".otf")):fetch(n,os.path.join(fd,n));nf+=1
         if nf:sh(["fc-cache","-f"])
         W,H=str(M.get("w",1920)),str(M.get("h",1080));settle=M.get("settle","raf2")
         # ---- gatekeeper: fail fast with plain-English problems
@@ -221,7 +255,7 @@ def process(job):
 def still_ready(j):
     """Claim check right before starting: another run may have taken this video a moment ago."""
     names={f["name"] for f in children(j["folder_id"])}
-    return "render.json" in names and "render_status.json" not in names
+    return ("render.json" in names or "render_package.zip" in names) and "render_status.json" not in names
 def main():
     ap=argparse.ArgumentParser();s=ap.add_subparsers(dest="cmd",required=True);l=s.add_parser("list");l.add_argument("--max-jobs",type=int,default=20);r=s.add_parser("run");r.add_argument("--max-jobs",type=int,default=5);r.add_argument("--only")
     a=ap.parse_args();jobs=ready_jobs()
